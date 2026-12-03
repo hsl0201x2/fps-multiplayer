@@ -2033,6 +2033,8 @@ function buildMenu() {
           <div id="sightOptions"></div>
         </div>
         <div class="menuPage" id="page-controls">
+          <div class="secTitle">Sights <span>Change iron sight or red dot without changing weapons</span></div>
+          <div id="sightOptionsControls"></div>
           <div class="secTitle">Mouse</div>
           <div id="sliders"></div>
           <div class="secTitle">Camera</div>
@@ -3025,9 +3027,13 @@ function applySights() {
   }
 }
 function renderSights() {
-  const host = document.getElementById("sightOptions"); if (!host) return;
-  host.innerHTML = [2, 3, 4, 5].map(id => `<div class="sightRow"><span class="sightName">${weapons[id].name}</span>${[["iron", "Iron sight"], ["dot", "Red dot"]].map(([v, n]) => `<button type="button" class="btn small${sightChoice(id) === v ? " sel" : ""}" data-sight="${id}:${v}">${n}</button>`).join("")}</div>`).join("") + `<p class="pageNote">The AWP uses its built-in scope. Right-click aims any gun down its sights.</p>`;
-  host.querySelectorAll("[data-sight]").forEach(b => b.onclick = () => { const [id, v] = b.dataset.sight.split(":"); settings.sights[id] = v; saveSettings(); applySights(); renderSights(); });
+  const hosts = ["sightOptions", "sightOptionsControls"].map(id => document.getElementById(id)).filter(Boolean);
+  if (!hosts.length) return;
+  const html = [2, 3, 4, 5].map(id => `<div class="sightRow"><span class="sightName">${weapons[id].name}</span>${[["iron", "Iron sight"], ["dot", "Red dot"]].map(([v, n]) => `<button type="button" class="btn small${sightChoice(id) === v ? " sel" : ""}" data-sight="${id}:${v}">${n}</button>`).join("")}</div>`).join("") + `<p class="pageNote">The AWP uses its built-in scope. Right-click aims any gun down its sights.</p>`;
+  for (const host of hosts) {
+    host.innerHTML = html;
+    host.querySelectorAll("[data-sight]").forEach(b => b.onclick = () => { const [id, v] = b.dataset.sight.split(":"); settings.sights[id] = v; saveSettings(); applySights(); renderSights(); });
+  }
 }
 
 function flashHitMarker(critical=false) {
@@ -6399,11 +6405,13 @@ function buildDesertMap() {
   tent(-12, 12, 5, 3.4); tent(12, 12, 5, 3.4, 0x7a6e4e); sandbags(0, 3, 8); addPalletStack(-6, 0, 15, 1.2, 1.2, 2); addBarrelCluster(8, 0, 15, 3);
   for (const x of [-56, 56]) for (let z = 12; z > -134; z -= 40) rockCluster(x * 0.96, z, 1.4);
 
-  // ---- the truck you arrive in stays as cover (its collision block is invisible: the moving truck is drawn by the intro)
-  { const tb = addPaintedBox(0, 0, 8, 3.0, 3.4, 8.4, 0x55603f); tb.visible = false; }
-  // ---- tanks: indestructible scenery that really does fire. Their collision hulls are invisible, the models are drawn by the mission
+  // Mission-only collision hulls for vehicles rendered by the mission intro and tank system.
+  // Versus/survival has no such models, so do not leave invisible blockers behind.
   const tankSpecs = [{ x: -20, z: -24, yaw: 0 }, { x: 22, z: -36, yaw: 0 }, { x: 0, z: -101, yaw: 0 }];
-  for (const t of tankSpecs) { const hb = addPaintedBox(t.x, 0, t.z, 5.2, 2.6, 8.4, 0x5a6340); hb.visible = false; }
+  if (settings.mode === "missions" || missionRun) {
+    const tb = addPaintedBox(0, 0, 8, 3.0, 3.4, 8.4, 0x55603f); tb.visible = false;
+    for (const t of tankSpecs) { const hb = addPaintedBox(t.x, 0, t.z, 5.2, 2.6, 8.4, 0x5a6340); hb.visible = false; }
+  }
 
   // ---- mission data
   const S = (x, y, z, r = 0.7) => snapFree(x, y, z, r);
@@ -9774,27 +9782,38 @@ function castBullet(origin, dir) {
   return { type: "miss", point: origin.clone().add(dir.clone().multiplyScalar(140)) };
 }
 
-// Shotgun blast jump: aim steeply at the floor (or the top of whatever you're standing on) within a few metres
-// and the blast throws you up ~2.7 m, enough to clear 2.6 m containers.
-const SHOTGUN_BLAST_JUMP = 10.5;       // launch speed (m/s); apex = v^2 / (2 * gravity)
-const SHOTGUN_BLAST_RANGE = 3.2;       // max distance to the floor point you shoot
-const SHOTGUN_BLAST_MIN_DOWN = 0.45;   // how steeply down you must aim (sin of the pitch, ~27 degrees)
-function tryShotgunGroundBlast() {
+// Close-range shotgun boosts: a nearby wall or floor sends the player opposite the aim ray.
+const SHOTGUN_BLAST_JUMP = 10.5;
+const SHOTGUN_BLAST_RANGE = 3.2;
+const SHOTGUN_WALL_BOOST_RANGE = 2.0;
+const SHOTGUN_BLAST_MIN_DOWN = 0.45;
+function applyShotgunBoost(direction, speed) {
+  const impulse = direction.clone().normalize().multiplyScalar(speed);
+  playerKnock.x += impulse.x; playerKnock.z += impulse.z;
+  const horizontal = Math.hypot(playerKnock.x, playerKnock.z);
+  if (horizontal > KNOCKBACK_MAX) { playerKnock.x *= KNOCKBACK_MAX / horizontal; playerKnock.z *= KNOCKBACK_MAX / horizontal; }
+  yVel = clamp(yVel + impulse.y, -SHOTGUN_BLAST_JUMP, SHOTGUN_BLAST_JUMP * 1.15);
+  PLAYER.grounded = false;
+  jumpQueued = false;
+}
+function tryShotgunBoost() {
   if (activeLadder || dying) return false;
   const origin = camera.position.clone();
   const dir = getShotDirection(0);
+  const hit = castBullet(origin, dir);
+  if (hit.type === "wall" && hit.point.distanceTo(origin) <= SHOTGUN_WALL_BOOST_RANGE) {
+    applyShotgunBoost(dir.clone().negate(), SHOTGUN_BLAST_JUMP * 0.86);
+    spawnHitParticles(hit.point, 0xd9c9a3);
+    return true;
+  }
   if (dir.y > -SHOTGUN_BLAST_MIN_DOWN) return false;
   const feetY = camera.position.y - curEye;
   const floorY = getSupportHeight(camera.position.x, camera.position.z, feetY);
-  const t = (camera.position.y - floorY) / -dir.y;           // distance along the aim ray to the floor
-  if (t > SHOTGUN_BLAST_RANGE) return false;
-  const hit = castBullet(origin, dir);
-  if (hit.type === "wall" && hit.point.distanceTo(origin) < t - 0.05) return false;   // something solid is in the way
-  yVel = SHOTGUN_BLAST_JUMP;
-  PLAYER.grounded = false;
-  jumpQueued = false;
-  const spot = origin.clone().addScaledVector(dir, t);
-  spawnHitParticles(spot, 0xd9c9a3);
+  const t = (camera.position.y - floorY) / -dir.y;
+  if (t < 0 || t > SHOTGUN_BLAST_RANGE) return false;
+  if (hit.type === "wall" && hit.point.distanceTo(origin) < t - 0.05) return false;
+  applyShotgunBoost(dir.clone().negate(), SHOTGUN_BLAST_JUMP);
+  spawnHitParticles(origin.clone().addScaledVector(dir, t), 0xd9c9a3);
   return true;
 }
 
@@ -10140,7 +10159,7 @@ function shoot() {
   }
 
   // Mossberg fired at the ground launches you upward (instead of the usual backwards shove)
-  const groundBlast = w.type === "shotgun" && tryShotgunGroundBlast();
+  const groundBlast = w.type === "shotgun" && tryShotgunBoost();
   if (!groundBlast) applyPlayerKnockback(w.type);
 
   if (anyHit) {
@@ -12940,6 +12959,12 @@ function animate(timestamp) {
   updateSmokeClouds(dt);
 
   updateBulletFx(dt);
+  // Versus freezes the world on result screens; let remote players finish falling.
+  if (dt <= 0 && dyingEnemies.length) {
+    for (const corpse of dyingEnemies) {
+      if (corpse.userData?.keepCorpse && corpse.userData?.remotePlayerId) updateDyingEnemies(rawDt, corpse);
+    }
+  }
   // tracers decay
   for (let i = tracers.length - 1; i >= 0; i--) {
     const tr = tracers[i];
@@ -13746,6 +13771,8 @@ initDeathScreen();
 .pRow b.f{color:var(--blue)}.pRow b.e{color:var(--red)}
 /* ===== round win / loss splash (full-screen title card) ===== */
 .spl{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;overflow:hidden;cursor:pointer;animation:splOut .28s ease-in .88s forwards}
+.splBackModes{position:absolute;z-index:4;left:50%;bottom:6vh;transform:translateX(-50%);white-space:nowrap;font-size:clamp(11px,1.3vw,15px);padding:11px 20px;letter-spacing:.1em}
+.splBackModes:active{transform:translateX(-50%) translateY(1px)}
 .spl::before{content:"";position:absolute;inset:0;background:repeating-linear-gradient(0deg,rgba(255,255,255,.04) 0 1px,transparent 1px 4px),radial-gradient(circle,rgba(255,255,255,.08) 1px,transparent 1.5px) 0 0/9px 9px;opacity:.55;animation:scan 6s linear infinite}
 .spl::after{content:"";position:absolute;inset:0;background:radial-gradient(ellipse at center,transparent 50%,rgba(0,0,0,.45) 100%);pointer-events:none}
 .splT{position:relative;z-index:2;font-size:clamp(48px,11vw,175px);font-weight:800;line-height:1;letter-spacing:.02em;text-transform:uppercase;color:#fff;text-shadow:0 0 34px rgba(180,230,255,.3);animation:splIn .34s cubic-bezier(.15,.9,.2,1) both,glitch 1.35s .34s steps(1) 1}
@@ -14190,11 +14217,19 @@ body.mpNav #hud{top:204px}
   function showResult(data){
     const r=resultInfo(data);
     clearInterval(countdownTimer);hideBanner();hudEl.hidden=true;
-    show(`<div class="spl ${r.kind}" id="mpSplash"><div class="splT" data-t="${r.title}">${r.title}</div></div>`,"splash-intro "+r.kind);
+    show(`<div class="spl ${r.kind}" id="mpSplash"><div class="splT" data-t="${r.title}">${r.title}</div>${host()?'<button class="mpBtn primary splBackModes" id="mpBackModesSplash">Back to game modes</button>':""}</div>`,"splash-intro "+r.kind);
     $("mpSplash").addEventListener("click",()=>goScore());
+    $("mpBackModesSplash")?.addEventListener("click",e=>{e.stopPropagation();returnToModes();});
     const revealDelay=matchMedia("(prefers-reduced-motion: reduce)").matches?60:150;
     setTimeout(()=>{if(modal.classList.contains("splash-intro")){modal.classList.remove("splash-intro");modal.classList.add("splash");}},revealDelay);
     clearTimeout(stageTimer);stageTimer=setTimeout(goScore,1650);
+  }
+  async function returnToModes(){
+    clearTimeout(stageTimer);
+    const button=$("mpBackModesSplash")||$("mpBackModes");
+    if(button)button.disabled=true;
+    const result=await request("lobby:return-to-modes");
+    if(!result.ok){if(button)button.disabled=false;alert(result.error||"Could not return to game modes.");}
   }
   function goScore(){
     clearTimeout(stageTimer);
@@ -14219,10 +14254,10 @@ body.mpNav #hud{top:204px}
     const readyN=players.filter(p=>p.readyAgain).length,iReady=!!me?.readyAgain;
     let ctrl;
     if(r.over){
-      ctrl=host()?`<button class="mpBtn primary" id="mpAgain">Play again</button><span class="rdyInfo">${readyN?`${readyN} waiting`:"Only you can start the next match"}</span>`
+      ctrl=host()?`<button class="mpBtn" id="mpBackModes">Back to game modes</button><button class="mpBtn primary" id="mpAgain">Play again</button><span class="rdyInfo">${readyN?`${readyN} waiting`:"Only you can start the next match"}</span>`
         :`<button class="mpBtn primary" id="mpWait" ${iReady?"disabled":""}>${iReady?"Waiting for host…":"Play again"}</button>`;
     }else{
-      ctrl=`<button class="mpBtn primary" id="mpReady" ${iReady?"disabled":""}>${iReady?"Ready ✓":"Ready"}</button><span class="rdyInfo"><b>${readyN}/${players.length}</b> ready · next round starts when everyone is ready</span>`;
+      ctrl=`${host()?'<button class="mpBtn" id="mpBackModes">Back to game modes</button>':""}<button class="mpBtn primary" id="mpReady" ${iReady?"disabled":""}>${iReady?"Ready ✓":"Ready"}</button><span class="rdyInfo"><b>${readyN}/${players.length}</b> ready · next round starts when everyone is ready</span>`;
     }
     show(`<div class="rs ${animate?"":"noanim"}">
       <div class="scrHead"><div><div class="scrTitle">${r.title}</div><div class="scrChip">${r.over?"Final result":esc(mapName)+" · Round "+(state?.round||1)+" of "+(cfg.rounds||1)}</div><div class="scrSub">${esc(sub)}</div></div></div>
@@ -14234,6 +14269,7 @@ body.mpNav #hud{top:204px}
         <div class="sp"></div>${ctrl}<button class="mpBtn danger" id="mpLeave">Leave</button></div></div>`,r.kind);
     wireLeave();
     $("mpReady")?.addEventListener("click",()=>{multiplayerSocket.emit("match:ready");$("mpReady").disabled=true;$("mpReady").textContent="Ready ✓";});
+    $("mpBackModes")?.addEventListener("click",returnToModes);
     $("mpAgain")?.addEventListener("click",async()=>{const x=await request("match:play-again");if(!x.ok)alert(x.error);});
     $("mpWait")?.addEventListener("click",()=>{multiplayerSocket.emit("match:ready");$("mpWait").disabled=true;$("mpWait").textContent="Waiting for host…";});
   }
@@ -14415,6 +14451,14 @@ body.mpNav #hud{top:204px}
 
   multiplayerSocket.on("lobby:state",state=>{
     mpState=state;
+    if(state.phase==="mode-select"){
+      mpResult=null;matchStage=0;window.__fpsHoldOverlay=false;window.__fpsVersusActive=false;window.__fpsLocalTeam=null;
+      roundActive=false;PLAYER_MAX_HP=100;
+      if(dying){dying=false;deathT=0;document.body.classList.remove("dead");if(weaponGroup)weaponGroup.visible=true;}
+      if(savedSolo){settings.map=savedSolo.map;settings.mode=savedSolo.mode;settings.sandbox=savedSolo.sandbox;if(savedSolo.sideUtility)settings.sideUtility=savedSolo.sideUtility;savedSolo=null;}
+      window.__fpsSoloMenuSettings=null;
+      if(savedHotbar){hotbar=savedHotbar;savedHotbar=null;updateHotbarHud();}window.__fpsSoloHotbar=null;
+    }
     if(state.phase==="playing"){
       const self=state.players?.find(p=>p.id===multiplayerSocket.id);
       if(self){
