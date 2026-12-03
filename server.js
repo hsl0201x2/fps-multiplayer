@@ -29,7 +29,7 @@ const STANCES = new Set(["stand", "crouch", "slide", "air"]);
 const HEAL_DELAY_MS = 5200;     // no regeneration for this long after taking damage
 const HEAL_RATE = 13;           // hp per second
 const SPRINT_FLAG_MS = 500;     // a "sprinting" report counts only while it is this fresh
-const PLAYER_FALL_MS = 650;   // show the round result just after local/remote death falls finish
+const PLAYER_FALL_MS = 900;   // leave time for local and remote elimination falls to finish
 
 function cleanProfile(raw = {}) {
   const username = String(raw.username || "Player")
@@ -436,6 +436,53 @@ io.on("connection", (socket) => {
       return ack(callback, { ok: false, error: "Only the lobby host can continue." });
     }
     lobby.phase = "mode-select";
+    sendLobby(lobby);
+    ack(callback, { ok: true, state: lobbyState(lobby) });
+  });
+
+  socket.on("lobby:return-to-modes", (_data, callback) => {
+    const lobby = getLobby(socket);
+    if (!lobby) return ack(callback, { ok: false, error: "Join a lobby first." });
+    if (lobby.hostId !== socket.id) {
+      return ack(callback, { ok: false, error: "Only the lobby host can return to game modes." });
+    }
+    if (!["round-result", "match-result"].includes(lobby.phase)) {
+      return ack(callback, { ok: false, error: "The match has not ended yet." });
+    }
+    clearTimeout(lobby.loadoutTimer);
+    clearTimeout(lobby.nextRoundTimer);
+    clearTimeout(lobby.roundResultTimer);
+    lobby.loadoutTimer = null;
+    lobby.nextRoundTimer = null;
+    lobby.roundResultTimer = null;
+    lobby.pendingRoundWinner = null;
+    lobby.phase = "mode-select";
+    lobby.mode = null;
+    lobby.config = null;
+    lobby.draft = null;
+    lobby.round = 0;
+    lobby.wins = { red: 0, blue: 0 };
+    lobby.ready.clear();
+    lobby.loadoutReady.clear();
+    lobby.utilityProjectiles?.clear();
+    lobby.roundSpawnOrder = [];
+    lobby.mapSeed = 0;
+    lobby.spawnSeed = 0;
+    for (const player of lobby.players.values()) {
+      player.hp = 100;
+      player.alive = true;
+      player.team = null;
+      player.position = null;
+      player.aim = null;
+      player.stance = "stand";
+      player.sprinting = false;
+      player.loadout = [];
+      player.utilityAmmo = 0;
+      player.kills = 0;
+      player.deaths = 0;
+      player.damage = 0;
+      player.updatedAt = Date.now();
+    }
     sendLobby(lobby);
     ack(callback, { ok: true, state: lobbyState(lobby) });
   });
