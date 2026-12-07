@@ -13148,6 +13148,9 @@ initDeathScreen();
     };
     let latestPlayersSnapshot = [];
     let lobbyPlayerSnapshots = [];
+    const REMOTE_INTERPOLATION_DELAY_MS = 80;
+    const REMOTE_MAX_EXTRAPOLATION_MS = 80;
+    const mixRemoteYaw = (from, to, t) => from + Math.atan2(Math.sin(to - from), Math.cos(to - from)) * t;
     let activeLobbyCode = null;
     let lobbyRequestBusy = false;
 
@@ -13334,7 +13337,8 @@ initDeathScreen();
         typeof player.id === "string" &&
         !player.stale,
       );
-      updateLobbyInterface();
+      // Player counts and lobby controls refresh on lobby-state/disconnect events;
+      // position packets should stay off the DOM update path.
       if (!scene) return;
 
       { const me = lobbyPlayerSnapshots.find((q) => q.id === multiplayerSocket.id);   // server-side regeneration: only ever raises our hp here (damage arrives via lobby:state)
@@ -13366,14 +13370,14 @@ initDeathScreen();
         if (avatar.group.parent !== scene) scene.add(avatar.group);
         const now = performance.now();
         const nextPos = new THREE.Vector3(x, y, z);
-        if (avatar.lastPosition && now > avatar.lastAt) {
-          const dt = Math.max(0.02, (now - avatar.lastAt) / 1000);
-          avatar.group.userData.vel.copy(nextPos).sub(avatar.lastPosition).multiplyScalar(1 / dt);
-        }
-        avatar.lastPosition = nextPos.clone(); avatar.lastAt = now;
         if (!avatar.target) { avatar.target = nextPos.clone(); avatar.group.position.copy(nextPos); }
         else avatar.target.copy(nextPos);
         avatar.targetYaw = playerYaw;
+        const samples = avatar.samples || (avatar.samples = []);
+        const sample = { time: now, position: nextPos, yaw: playerYaw, pitch: playerPitch, stance: player.stance || "stand" };
+        if (samples.length && now - samples[samples.length - 1].time < 2) samples[samples.length - 1] = sample;
+        else samples.push(sample);
+        while (samples.length > 24 || (samples.length > 2 && samples[1].time < now - 1200)) samples.shift();
         avatar.group.userData.remotePitch = playerPitch;
         avatar.group.userData.remoteStance = player.stance || "stand";
         avatar.group.userData.remotePlayerId = playerId;
@@ -13402,7 +13406,40 @@ initDeathScreen();
       }
     }
 
-    // Smooth + animate every remote player each frame, using the same walk/run/aim rig as the enemies.
+    function sampleRemoteMotion(avatar, sampleTime) {
+      const samples = avatar.samples;
+      if (!samples?.length) return null;
+      while (samples.length > 2 && samples[1].time < sampleTime) samples.shift();
+      const a = samples[0], b = samples[1];
+      if (!b || sampleTime <= a.time) return a;
+      if (sampleTime <= b.time) {
+        const t = Math.max(0, Math.min(1, (sampleTime - a.time) / Math.max(1, b.time - a.time)));
+        return {
+          x: a.position.x + (b.position.x - a.position.x) * t,
+          y: a.position.y + (b.position.y - a.position.y) * t,
+          z: a.position.z + (b.position.z - a.position.z) * t,
+          yaw: mixRemoteYaw(a.yaw, b.yaw, t),
+          pitch: a.pitch + (b.pitch - a.pitch) * t,
+          stance: t < 0.5 ? a.stance : b.stance,
+        };
+      }
+      const ahead = Math.min(REMOTE_MAX_EXTRAPOLATION_MS, sampleTime - b.time) / 1000;
+      const span = Math.max(1, b.time - a.time) / 1000;
+      const vx = Math.max(-28, Math.min(28, (b.position.x - a.position.x) / span));
+      const vy = Math.max(-24, Math.min(24, (b.position.y - a.position.y) / span));
+      const vz = Math.max(-28, Math.min(28, (b.position.z - a.position.z) / span));
+      return {
+        x: b.position.x + vx * ahead,
+        y: b.position.y + vy * ahead,
+        z: b.position.z + vz * ahead,
+        yaw: mixRemoteYaw(a.yaw, b.yaw, Math.min(1, ahead / span)),
+        pitch: b.pitch,
+        stance: b.stance,
+      };
+    }
+
+    // Render remote players slightly behind the newest packet and interpolate between
+    // snapshots, masking ordinary packet jitter without changing movement or hit rules.
     (function remoteLoop() {
       let last = performance.now();
       function frame(now) {
@@ -13411,20 +13448,21 @@ initDeathScreen();
         for (const avatar of remoteAvatarById.values()) {
           const g = avatar.group;
           if (!avatar.target || !g.visible) continue;
+          const remoteState = sampleRemoteMotion(avatar, now - REMOTE_INTERPOLATION_DELAY_MS);
           const tag=g.userData.nameLabel;
           if(tag){
             const tagWorld=new THREE.Vector3(g.position.x,g.position.y+(tag.position.y||2.55),g.position.z);
             tag.visible=!lineBlockedBySmoke(camera.position,tagWorld);
           }
           if (g.userData.dying) continue; // global render loop advances the ragdoll once per frame
-          const k = 1 - Math.exp(-dt * 16);
           const px = g.position.x, pz = g.position.z;
-          g.position.x += (avatar.target.x - g.position.x) * k;
-          g.position.y += (avatar.target.y - g.position.y) * k;
-          g.position.z += (avatar.target.z - g.position.z) * k;
-          if (Math.hypot(avatar.target.x - g.position.x, avatar.target.z - g.position.z) > 6) g.position.copy(avatar.target);
-          let dy = ((avatar.targetYaw - g.rotation.y + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
-          g.rotation.y += dy * k;
+          if (remoteState) {
+            g.position.set(remoteState.x, remoteState.y, remoteState.z);
+            const dy = Math.atan2(Math.sin(remoteState.yaw - g.rotation.y), Math.cos(remoteState.yaw - g.rotation.y));
+            g.rotation.y += dy * (1 - Math.exp(-dt * 24));
+            g.userData.remotePitch = remoteState.pitch;
+            g.userData.remoteStance = remoteState.stance;
+          }
           const vk = 1 - Math.exp(-dt * 10);
           g.userData.vel.x += ((g.position.x - px) / dt - g.userData.vel.x) * vk;
           g.userData.vel.z += ((g.position.z - pz) / dt - g.userData.vel.z) * vk;
@@ -13581,7 +13619,7 @@ initDeathScreen();
     updateLobbyInterface();
 
     setInterval(() => {
-      if (!multiplayerSocket.connected || !camera) return;
+      if (!multiplayerSocket.connected || !camera || !activeLobbyCode || !roundActive) return;
 
       multiplayerSocket.emit("player:update", {
         position: {
@@ -13962,7 +14000,7 @@ body.mpNav #hud{top:204px}
   window.startRun=function(){_baseStartRun.apply(this,arguments);try{if(!window.__fpsVersusActive)coopGather();}catch(e){console.warn(e);}};
 
   // ---------- state ----------
-  let savedHotbar=null,savedSolo=null,countdownTimer=null,stageTimer=null,matchStage=0,mpPaused=false,mpSettingsOpen=false,fellSent=false,mpDraft=null;
+  let savedHotbar=null,savedSolo=null,countdownTimer=null,stageTimer=null,fallResultTimer=null,matchStage=0,mpPaused=false,mpSettingsOpen=false,fellSent=false,mpDraft=null;
   const TEAM_NAME={red:"Red team",blue:"Blue team"},TEAM_HEX={red:"#ff5a5a",blue:"#4db8ff"};
   const SKIN_LABEL={rifler:"Rifler",shotgun:"Shotgunner",sniper:"Sniper",heavy:"Heavy"};
   const cntEl=$("mpCount"),hudEl=$("mpHud"),feedEl=$("mpFeed"),banEl=$("mpBanner");
@@ -14022,6 +14060,12 @@ body.mpNav #hud{top:204px}
   }
   function addKill(k){
     if(k.victimId)(window.__fpsKillerOf||(window.__fpsKillerOf=new Map())).set(k.victimId,k.killerId||null);
+    if(k.victimId===multiplayerSocket.id && window.__fpsVersusActive && roundActive){
+      startLocalVersusDeathFall();
+      dismissPauseSettings();
+      if(mpPaused){mpPaused=false;hide();}
+      roundActive=false;document.exitPointerLock?.();
+    }
     if(window.__fpsVersusActive && k.victimId){
       const avatar=remoteAvatarById.get(k.victimId);
       if(avatar && !avatar.group.userData.dying){
@@ -14215,6 +14259,7 @@ body.mpNav #hud{top:204px}
   }
   // Stage 0: big full-screen title card (glitchy, animated). Stage 1: scoreboard.
   function showResult(data){
+    clearTimeout(fallResultTimer);fallResultTimer=null;
     const r=resultInfo(data);
     clearInterval(countdownTimer);hideBanner();hudEl.hidden=true;
     show(`<div class="spl ${r.kind}" id="mpSplash"><div class="splT" data-t="${r.title}">${r.title}</div>${host()?'<button class="mpBtn primary splBackModes" id="mpBackModesSplash">Back to game modes</button>':""}</div>`,"splash-intro "+r.kind);
@@ -14230,6 +14275,21 @@ body.mpNav #hud{top:204px}
     if(button)button.disabled=true;
     const result=await request("lobby:return-to-modes");
     if(!result.ok){if(button)button.disabled=false;alert(result.error||"Could not return to game modes.");}
+  }
+  function showResultAfterFall(data){
+    clearTimeout(fallResultTimer);
+    const localRemaining=dying?Math.max(0,(DEATH_FALL_TIME-deathT)*1000):0;
+    const remoteRemaining=dyingEnemies.reduce((wait,corpse)=>{
+      const u=corpse.userData;
+      if(!u?.keepCorpse||!u.remotePlayerId)return wait;
+      return Math.max(wait,Math.max(0,(0.58-(u.deadT||0))*1000));
+    },0);
+    const wait=Math.max(localRemaining,remoteRemaining);
+    if(wait<=0){showResult(data);return;}
+    fallResultTimer=setTimeout(()=>{
+      fallResultTimer=null;
+      if(mpResult===data&&["round-result","match-result"].includes(mpState?.phase))showResult(data);
+    },wait+50);
   }
   function goScore(){
     clearTimeout(stageTimer);
@@ -14452,6 +14512,7 @@ body.mpNav #hud{top:204px}
   multiplayerSocket.on("lobby:state",state=>{
     mpState=state;
     if(state.phase==="mode-select"){
+      clearTimeout(fallResultTimer);fallResultTimer=null;
       mpResult=null;matchStage=0;window.__fpsHoldOverlay=false;window.__fpsVersusActive=false;window.__fpsLocalTeam=null;
       roundActive=false;PLAYER_MAX_HP=100;
       if(dying){dying=false;deathT=0;document.body.classList.remove("dead");if(weaponGroup)weaponGroup.visible=true;}
@@ -14486,7 +14547,7 @@ body.mpNav #hud{top:204px}
     window.__fpsHoldOverlay=true;overlayEl.style.display="none";   // keep the live game view (your own camera) behind the result screens
     document.exitPointerLock?.();
     cntEl.classList.remove("show");
-    showResult(data);   // title card first, then the scoreboard
+    showResultAfterFall(data);   // never cover the remaining elimination fall
   });
   multiplayerSocket.on("connect",()=>{if(activeLobbyCode)multiplayerSocket.emit("lobby:profile",profile());});
 })();
