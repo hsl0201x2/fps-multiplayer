@@ -29,7 +29,7 @@ const STANCES = new Set(["stand", "crouch", "slide", "air"]);
 const HEAL_DELAY_MS = 5200;     // no regeneration for this long after taking damage
 const HEAL_RATE = 13;           // hp per second
 const SPRINT_FLAG_MS = 500;     // a "sprinting" report counts only while it is this fresh
-const PLAYER_FALL_MS = 900;   // leave time for local and remote elimination falls to finish
+const PLAYER_FALL_MS = 650;   // the client waits for any remaining fall animation before showing results
 
 function cleanProfile(raw = {}) {
   const username = String(raw.username || "Player")
@@ -104,7 +104,22 @@ function teamCounts(lobby) {
   return c;
 }
 
+const PLAYER_SNAPSHOT_INTERVAL_MS = 33;
+function queuePlayersSnapshot(lobby) {
+  if (lobby.snapshotTimer) return;
+  const elapsed = Date.now() - (lobby.lastSnapshotAt || 0);
+  const wait = Math.max(0, PLAYER_SNAPSHOT_INTERVAL_MS - elapsed);
+  lobby.snapshotTimer = setTimeout(() => {
+    lobby.snapshotTimer = null;
+    if (lobbies.get(lobby.code) !== lobby) return;
+    lobby.lastSnapshotAt = Date.now();
+    io.to(lobby.code).emit("players:snapshot", publicPlayers(lobby));
+  }, wait);
+}
 function sendLobby(lobby) {
+  clearTimeout(lobby.snapshotTimer);
+  lobby.snapshotTimer = null;
+  lobby.lastSnapshotAt = Date.now();
   io.to(lobby.code).emit("lobby:state", lobbyState(lobby));
   io.to(lobby.code).emit("players:snapshot", publicPlayers(lobby));
 }
@@ -299,6 +314,7 @@ async function leaveLobby(socket) {
     clearTimeout(lobby.nextRoundTimer);
     clearTimeout(lobby.loadoutTimer);
     clearTimeout(lobby.roundResultTimer);
+    clearTimeout(lobby.snapshotTimer);
     lobbies.delete(lobby.code);
     return;
   }
@@ -652,7 +668,7 @@ io.on("connection", (socket) => {
     player.stance = STANCES.has(update.stance) ? update.stance : "stand";
     player.sprinting = update.sprint === true;
     player.updatedAt = Date.now();
-    io.to(lobby.code).emit("players:snapshot", publicPlayers(lobby));
+    queuePlayersSnapshot(lobby);
   });
 
   // Relay shot tracers so other players can see versus fire. This is visual
